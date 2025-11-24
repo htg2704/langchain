@@ -314,6 +314,7 @@ class Chroma(VectorStore):
         collection_metadata: dict | None = None,
         collection_configuration: CreateCollectionConfiguration | None = None,
         client: chromadb.ClientAPI | None = None,
+        async_client: chromadb.AsyncClientAPI | None = None,
         relevance_score_fn: Callable[[float], float] | None = None,
         create_collection_if_not_exists: bool | None = True,  # noqa: FBT001, FBT002
         *,
@@ -341,6 +342,8 @@ class Chroma(VectorStore):
 
             client: Chroma client. Documentation:
                     https://docs.trychroma.com/reference/python/client
+            async_client: Chroma async client. Documentation:
+                    https://docs.trychroma.com/reference/python/client
             relevance_score_fn: Function to calculate relevance score from distance.
                     Used only in `similarity_search_with_relevance_scores`
             create_collection_if_not_exists: Whether to create collection
@@ -367,6 +370,13 @@ class Chroma(VectorStore):
             raise ValueError(msg)
 
         if client is not None:
+            # Check if the client is an async client
+            if isinstance(client, chromadb.AsyncClientAPI):
+                msg = (
+                    "You passed an async client to the `client` parameter. "
+                    "Please use the `async_client` parameter instead."
+                )
+                raise ValueError(msg)
             self._client = client
 
         # PersistentClient
@@ -406,27 +416,57 @@ class Chroma(VectorStore):
             )
 
         else:
-            self._client = chromadb.Client(settings=_settings)
+            if async_client is None:
+                self._client = chromadb.Client(settings=_settings)
+            else:
+                self._client = None  # type: ignore[assignment]
+
+        self._async_client = async_client
 
         self._embedding_function = embedding_function
-        self._chroma_collection: chromadb.Collection | None = None
+        self._chroma_collection: Any | None = None
         self._collection_name = collection_name
         self._collection_metadata = collection_metadata
         self._collection_configuration = collection_configuration
         if create_collection_if_not_exists:
             self.__ensure_collection()
-        else:
+        elif self._client:
             self._chroma_collection = self._client.get_collection(name=collection_name)
         self.override_relevance_score_fn = relevance_score_fn
 
     def __ensure_collection(self) -> None:
         """Ensure that the collection exists or create it."""
-        self._chroma_collection = self._client.get_or_create_collection(
-            name=self._collection_name,
-            embedding_function=None,
-            metadata=self._collection_metadata,
-            configuration=self._collection_configuration,
-        )
+        if self._client:
+            self._chroma_collection = self._client.get_or_create_collection(
+                name=self._collection_name,
+                embedding_function=None,
+                metadata=self._collection_metadata,
+                configuration=self._collection_configuration,
+            )
+
+    async def _aensure_collection(self) -> None:
+        """Ensure that the collection exists or create it."""
+        if self._async_client:
+            self._chroma_collection = await self._async_client.get_or_create_collection(
+                name=self._collection_name,
+                embedding_function=None,
+                metadata=self._collection_metadata,
+                configuration=self._collection_configuration,
+            )
+
+    async def _aget_collection(self) -> Any:
+        """Returns the underlying Chroma collection or throws an exception."""
+        if self._chroma_collection is None:
+            await self._aensure_collection()
+            if self._chroma_collection is None:
+                msg = (
+                    "Chroma collection not initialized. "
+                    "Use `reset_collection` to re-create and initialize the collection."
+                )
+                raise ValueError(
+                    msg,
+                )
+        return self._chroma_collection
 
     @property
     def _collection(self) -> chromadb.Collection:
@@ -590,6 +630,100 @@ class Chroma(VectorStore):
             self._collection.upsert(
                 embeddings=embeddings,
                 documents=b64_texts,
+                ids=ids,
+            )
+        return ids
+
+    async def aadd_texts(
+        self,
+        texts: Iterable[str],
+        metadatas: list[dict] | None = None,
+        ids: list[str] | None = None,
+        **kwargs: Any,
+    ) -> list[str]:
+        """Run more texts through the embeddings and add to the `VectorStore`.
+
+        Args:
+            texts: Texts to add to the `VectorStore`.
+            metadatas: Optional list of metadatas.
+                    When querying, you can filter on this metadata.
+            ids: Optional list of IDs. (Items without IDs will be assigned UUIDs)
+            kwargs: Additional keyword arguments.
+
+        Returns:
+            List of IDs of the added texts.
+
+        Raises:
+            ValueError: When metadata is incorrect.
+        """
+        if not self._async_client:
+            msg = "Async client not initialized"
+            raise ValueError(msg)
+
+        if ids is None:
+            ids = [str(uuid.uuid4()) for _ in texts]
+        else:
+            ids = [id_ if id_ is not None else str(uuid.uuid4()) for id_ in ids]
+
+        embeddings = None
+        texts = list(texts)
+        if self._embedding_function is not None:
+            embeddings = await self._embedding_function.aembed_documents(texts)
+        if metadatas:
+            # fill metadatas with empty dicts if somebody
+            # did not specify metadata for all texts
+            length_diff = len(texts) - len(metadatas)
+            if length_diff:
+                metadatas = metadatas + [{}] * length_diff
+            empty_ids = []
+            non_empty_ids = []
+            for idx, m in enumerate(metadatas):
+                if m:
+                    non_empty_ids.append(idx)
+                else:
+                    empty_ids.append(idx)
+            if non_empty_ids:
+                metadatas = [metadatas[idx] for idx in non_empty_ids]
+                texts_with_metadatas = [texts[idx] for idx in non_empty_ids]
+                embeddings_with_metadatas = (
+                    [embeddings[idx] for idx in non_empty_ids]
+                    if embeddings is not None and len(embeddings) > 0
+                    else None
+                )
+                ids_with_metadata = [ids[idx] for idx in non_empty_ids]
+                try:
+                    collection = await self._aget_collection()
+                    await collection.upsert(
+                        metadatas=metadatas,  # type: ignore[arg-type]
+                        embeddings=embeddings_with_metadatas,  # type: ignore[arg-type]
+                        documents=texts_with_metadatas,
+                        ids=ids_with_metadata,
+                    )
+                except ValueError as e:
+                    if "Expected metadata value to be" in str(e):
+                        msg = (
+                            "Try filtering complex metadata from the document using "
+                            "langchain_community.vectorstores.utils.filter_complex_metadata."
+                        )
+                        raise ValueError(e.args[0] + "\n\n" + msg) from e
+                    raise e
+            if empty_ids:
+                texts_without_metadatas = [texts[j] for j in empty_ids]
+                embeddings_without_metadatas = (
+                    [embeddings[j] for j in empty_ids] if embeddings else None
+                )
+                ids_without_metadatas = [ids[j] for j in empty_ids]
+                collection = await self._aget_collection()
+                await collection.upsert(
+                    embeddings=embeddings_without_metadatas,  # type: ignore[arg-type]
+                    documents=texts_without_metadatas,
+                    ids=ids_without_metadatas,
+                )
+        else:
+            collection = await self._aget_collection()
+            await collection.upsert(
+                embeddings=embeddings,  # type: ignore[arg-type]
+                documents=texts,
                 ids=ids,
             )
         return ids
@@ -809,6 +943,99 @@ class Chroma(VectorStore):
             )
 
         return _results_to_docs_and_scores(results)
+
+    async def asimilarity_search(
+        self,
+        query: str,
+        k: int = DEFAULT_K,
+        filter: dict[str, str] | None = None,  # noqa: A002
+        **kwargs: Any,
+    ) -> list[Document]:
+        """Run similarity search with Chroma.
+
+        Args:
+            query: Query text to search for.
+            k: Number of results to return.
+            filter: Filter by metadata.
+            kwargs: Additional keyword arguments to pass to Chroma collection query.
+
+        Returns:
+            List of documents most similar to the query text.
+        """
+        docs_and_scores = await self.asimilarity_search_with_score(
+            query,
+            k,
+            filter=filter,
+            **kwargs,
+        )
+        return [doc for doc, _ in docs_and_scores]
+
+    async def asimilarity_search_with_score(
+        self,
+        query: str,
+        k: int = DEFAULT_K,
+        filter: dict[str, str] | None = None,  # noqa: A002
+        where_document: dict[str, str] | None = None,
+        **kwargs: Any,
+    ) -> list[tuple[Document, float]]:
+        """Run similarity search with Chroma with distance.
+
+        Args:
+            query: Query text to search for.
+            k: Number of results to return.
+            filter: Filter by metadata.
+            where_document: dict used to filter by document contents.
+                    E.g. {"$contains": "hello"}.
+            kwargs: Additional keyword arguments to pass to Chroma collection query.
+
+        Returns:
+            List of documents most similar to the query text and
+            distance in float for each. Lower score represents more similarity.
+        """
+        if not self._async_client:
+            msg = "Async client not initialized"
+            raise ValueError(msg)
+
+        if self._embedding_function is None:
+            results = await self.__aquery_collection(
+                query_texts=[query],
+                n_results=k,
+                where=filter,
+                where_document=where_document,
+                **kwargs,
+            )
+        else:
+            query_embedding = await self._embedding_function.aembed_query(query)
+            results = await self.__aquery_collection(
+                query_embeddings=[query_embedding],
+                n_results=k,
+                where=filter,
+                where_document=where_document,
+                **kwargs,
+            )
+
+        return _results_to_docs_and_scores(results)
+
+    @xor_args(("query_texts", "query_embeddings"))
+    async def __aquery_collection(
+        self,
+        query_texts: list[str] | None = None,
+        query_embeddings: list[list[float]] | None = None,
+        n_results: int = 4,
+        where: dict[str, str] | None = None,
+        where_document: dict[str, str] | None = None,
+        **kwargs: Any,
+    ) -> list[Document] | chromadb.QueryResult:
+        """Query the chroma collection."""
+        collection = await self._aget_collection()
+        return await collection.query(
+            query_texts=query_texts,
+            query_embeddings=query_embeddings,  # type: ignore[arg-type]
+            n_results=n_results,
+            where=where,  # type: ignore[arg-type]
+            where_document=where_document,  # type: ignore[arg-type]
+            **kwargs,
+        )
 
     def similarity_search_with_vectors(
         self,
@@ -1411,3 +1638,13 @@ class Chroma(VectorStore):
             kwargs: Additional keyword arguments.
         """
         self._collection.delete(ids=ids, **kwargs)
+
+    async def adelete(self, ids: list[str] | None = None, **kwargs: Any) -> None:
+        """Delete by vector IDs.
+
+        Args:
+            ids: List of ids to delete.
+            kwargs: Additional keyword arguments.
+        """
+        collection = await self._aget_collection()
+        await collection.delete(ids=ids, **kwargs)
